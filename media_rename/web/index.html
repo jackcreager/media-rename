@@ -50,34 +50,37 @@
 
         <form id="scan-form" autocomplete="off">
           <div class="field">
-            <label for="input-path">Media Folder (or single video file)</label>
+            <label for="input-path">Media Folder or Single Video File</label>
             <div class="input-row">
               <input id="input-path" type="text" placeholder="/path/to/unsorted/media" required />
-              <button type="button" class="btn btn-secondary" data-browse-target="input-path">Browse…</button>
+              <button type="button" class="btn btn-secondary" data-browse-target="input-path" data-allow-files="true">Browse…</button>
+              <button type="button" id="btn-list-files" class="btn btn-ghost" title="List & pick a specific video file from this folder">Files…</button>
             </div>
-            <span class="hint">Supports MKV, MP4, M4V, MOV, AVI, WebM, TS, M2TS, WMV, MPG, and more.</span>
+            <span class="hint">Pick a whole folder or click any individual video file (MKV, MP4, M4V, MOV, AVI, TS, etc.).</span>
           </div>
 
           <div id="target-fields" class="target-fields hidden">
-            <div class="field-grid-2">
-              <div class="field">
-                <label id="title-label" for="title-input">Title</label>
-                <input id="title-input" type="text" placeholder="e.g. Inception" />
+            <div class="field">
+              <label id="title-label" for="title-input">Title <span class="muted">(type partial name — accents optional)</span></label>
+              <div class="input-row">
+                <input id="title-input" type="text" placeholder="e.g. Inception or partial like 'nausicaa'" />
+                <button type="button" id="btn-title-search" class="btn btn-secondary">Search</button>
               </div>
+              <div id="title-search-results" class="search-results hidden"></div>
+            </div>
+            <div class="field-grid-2">
               <div class="field">
                 <label for="year-input">Year <span class="muted">(optional)</span></label>
                 <input id="year-input" type="number" min="1880" max="2100" placeholder="e.g. 2010" />
               </div>
-            </div>
-            <div class="field-grid-2">
               <div class="field">
-                <label for="imdb-input">IMDb ID <span class="muted">(optional)</span></label>
+                <label for="imdb-input">IMDb ID <span class="muted">(auto-filled on search pick)</span></label>
                 <input id="imdb-input" type="text" placeholder="e.g. tt1375666" />
               </div>
-              <div id="season-field" class="field hidden">
-                <label for="season-filter">Season Filter <span class="muted">(optional)</span></label>
-                <input id="season-filter" type="text" placeholder="e.g. 1 or 1-3" />
-              </div>
+            </div>
+            <div id="season-field" class="field hidden">
+              <label for="season-filter">Season Filter <span class="muted">(optional)</span></label>
+              <input id="season-filter" type="text" placeholder="e.g. 1 or 1-3" />
             </div>
           </div>
 
@@ -253,12 +256,12 @@
     </main>
   </div>
 
-  <!-- Folder Browser Modal -->
+  <!-- Folder & Video File Browser Modal -->
   <div id="browse-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="browse-title">
     <div class="modal-backdrop" data-close-modal></div>
     <div class="modal-dialog">
       <div class="modal-header">
-        <h3 id="browse-title">Select Folder</h3>
+        <h3 id="browse-title">Select Folder or Video File</h3>
         <button type="button" class="btn btn-ghost btn-sm" data-close-modal>&times;</button>
       </div>
       <div class="modal-path-bar">
@@ -270,11 +273,65 @@
           <button type="submit" class="btn btn-secondary btn-sm">Go</button>
         </form>
       </div>
+      <div class="browse-filter-bar">
+        <input id="browse-filter-input" type="text" placeholder="Filter folders & video files (accents optional, e.g. 'pokemon' or 'nausicaa')…" />
+        <button type="button" id="btn-browse-recursive" class="btn btn-ghost btn-sm hidden" title="Show all video files including subfolders">All Subfolder Files</button>
+      </div>
       <div id="browse-meta" class="browse-meta"></div>
       <div id="browse-entries" class="browse-entries"></div>
       <div class="modal-footer">
         <button type="button" class="btn btn-ghost" data-close-modal>Cancel</button>
+        <button type="button" id="btn-browse-select-file" class="btn btn-success hidden">Use Selected File</button>
         <button type="button" id="btn-browse-select" class="btn btn-primary">Use This Folder</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Manual Match / Quick Fix Modal -->
+  <div id="match-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="match-modal-title">
+    <div class="modal-backdrop" data-close-match-modal></div>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="match-modal-title">Pick Match for File</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-match-modal>&times;</button>
+      </div>
+      <div class="match-modal-body">
+        <div class="match-file-banner">
+          <span class="stat-label">Target File</span>
+          <code id="match-file-name"></code>
+        </div>
+
+        <div class="field" style="margin-top: 12px;">
+          <div class="segmented" role="tablist" aria-label="Manual match media type">
+            <button type="button" class="seg-btn match-type-btn active" data-match-type="movie">Movie</button>
+            <button type="button" class="seg-btn match-type-btn" data-match-type="series">TV Episode</button>
+          </div>
+        </div>
+
+        <form id="match-search-form" class="field">
+          <label for="match-search-input">Search by partial title <span class="muted">(no accents or symbols needed)</span></label>
+          <div class="input-row">
+            <input id="match-search-input" type="text" placeholder="e.g. pikachu, nausicaa, matrix" required />
+            <button type="submit" id="btn-match-search" class="btn btn-primary">Search</button>
+          </div>
+        </form>
+
+        <div id="match-ep-fields" class="field-grid-2 hidden">
+          <div class="field">
+            <label for="match-season-input">Season #</label>
+            <input id="match-season-input" type="number" min="0" value="1" />
+          </div>
+          <div class="field">
+            <label for="match-episode-input">Episode #</label>
+            <input id="match-episode-input" type="number" min="1" value="1" />
+          </div>
+        </div>
+
+        <div id="match-search-status" class="muted" style="margin-bottom: 8px;"></div>
+        <div id="match-search-results" class="search-results modal-search-results"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close-match-modal>Close</button>
       </div>
     </div>
   </div>

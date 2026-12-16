@@ -13,6 +13,7 @@ import json
 import re
 import secrets
 import shutil
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
@@ -34,7 +35,8 @@ _WINDOWS_RESERVED_NAMES = {
 
 def sanitize_filename(name: str) -> str:
     """Clean a title for cross-platform Plex/Jellyfin filesystem safety."""
-    cleaned = name.replace(": ", " - ").replace(":", " - ")
+    cleaned = unicodedata.normalize("NFC", name)
+    cleaned = cleaned.replace(": ", " - ").replace(":", " - ")
     cleaned = _ILLEGAL_CHARS_RE.sub("", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     cleaned = cleaned.rstrip(". ")

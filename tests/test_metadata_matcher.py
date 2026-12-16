@@ -254,6 +254,64 @@ class TestMetadataAndMatcher(unittest.TestCase):
                     with self.assertRaises(RateLimitBudgetExceeded):
                         http2.get_text("https://example.com/uncached")
 
+    def test_unicode_diacritic_folding_and_partial_movie_search(self) -> None:
+        from media_rename.filename_parser import parse_media_filename
+        from media_rename.metadata import fold_diacritics
+
+        # macOS NFD decomposed accent (e + combining acute) and precomposed umlaut
+        nfd_name = "Poke\u0301mon - Detective Pikachu (2019).mkv"
+        parsed = parse_media_filename(Path(nfd_name))
+        self.assertEqual(parsed.media_type, "movie")
+        self.assertEqual(parsed.year, 2019)
+        self.assertEqual(fold_diacritics(parsed.title), "Pokemon - Detective Pikachu")
+
+        pages = {
+            "https://v3-cinemeta.strem.io/catalog/movie/top/search=Pokemon%20Detective%20Pikachu.json": json.dumps(
+                {
+                    "metas": [
+                        {
+                            "id": "tt5884052",
+                            "imdb_id": "tt5884052",
+                            "name": "Pokémon Detective Pikachu",
+                            "releaseInfo": "2019",
+                        }
+                    ]
+                }
+            ),
+            "https://v3-cinemeta.strem.io/catalog/movie/top/search=nausicaa.json": json.dumps(
+                {
+                    "metas": [
+                        {
+                            "id": "tt0087544",
+                            "imdb_id": "tt0087544",
+                            "name": "Nausicaä of the Valley of the Wind",
+                            "releaseInfo": "1984",
+                        }
+                    ]
+                }
+            ),
+            "https://v3.sg.media-imdb.com/suggestion/n/nausicaa.json": json.dumps({"d": []}),
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            with MediaCache(Path(td) / "cache.db") as cache:
+                http = PoliteHttpClient(cache, RateLimitConfig(delay_seconds=0.0, jitter_seconds=0.0))
+                with mock.patch("urllib.request.urlopen", side_effect=lambda req, timeout=20: FakeResp(pages[req.full_url])):
+                    mc = MovieMetadataClient(http)
+                    # Exact lookup succeeds despite NFD accent + extra dash in filename!
+                    res = mc.lookup_movie(parsed.title, year=parsed.year)
+                    self.assertIsNotNone(res)
+                    assert res is not None
+                    self.assertEqual(res.title, "Pokémon Detective Pikachu")
+                    self.assertEqual(res.imdb_id, "tt5884052")
+
+                    # Partial plain-ASCII search finds accented long title!
+                    found = mc.search_movies("nausicaa")
+                    self.assertEqual(len(found), 1)
+                    self.assertEqual(found[0].title, "Nausicaä of the Valley of the Wind")
+                    self.assertEqual(found[0].year, 1984)
+                    self.assertEqual(found[0].imdb_id, "tt0087544")
+
 
 if __name__ == "__main__":
     unittest.main()

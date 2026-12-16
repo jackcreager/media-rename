@@ -5,10 +5,22 @@
   let activeJobId = null;
   let pollTimer = null;
   let lastJobData = null;
+
+  // Browse modal state
   let browseTargetInputId = null;
+  let browseAllowFiles = true;
   let browseCurrentDir = "";
   let browseParentDir = null;
+  let browseSelectedFile = null;
+  let browseRecursiveMode = false;
+  let browseLastDirs = [];
+  let browseLastFiles = [];
   let defaultHomeDir = "";
+
+  // Manual match modal state
+  let matchTargetFilePath = null;
+  let matchTargetFileName = "";
+  let matchModalType = "movie";
 
   const $ = (id) => document.getElementById(id);
 
@@ -18,6 +30,24 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  function foldText(str) {
+    return String(str ?? "")
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase();
+  }
+
+  function cleanFilenameForSearch(filename) {
+    // Strip extension, year in parens, resolution/release tags, and accents for an easy initial search query
+    let s = String(filename ?? "").replace(/\.[^.]+$/, "");
+    s = s.normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
+    s = s.replace(/\(\s*(?:19|20)\d{2}\s*\).*/g, "");
+    s = s.replace(/[\._]+/g, " ");
+    s = s.replace(/\b(?:2160p|1080p|720p|480p|bluray|remux|web-dl|webrip|hdtv|x264|x265|hevc)\b.*/i, "");
+    s = s.replace(/\s*[-–—]\s*/g, " ").replace(/\s+/g, " ").trim();
+    return s;
   }
 
   async function apiGet(url) {
@@ -124,20 +154,22 @@
     const showTarget = currentMode === "movie" || currentMode === "series";
     $("target-fields").classList.toggle("hidden", !showTarget);
     $("season-field").classList.toggle("hidden", currentMode !== "series");
+    $("title-search-results").classList.add("hidden");
+    $("title-search-results").innerHTML = "";
     if (currentMode === "movie") {
-      $("title-label").textContent = "Movie Title";
-      $("title-input").placeholder = "e.g. Inception";
+      $("title-label").innerHTML = 'Movie Title <span class="muted">(type partial name — accents optional)</span>';
+      $("title-input").placeholder = "e.g. pikachu, nausicaa, inception";
       $("imdb-input").placeholder = "e.g. tt1375666";
     } else if (currentMode === "series") {
-      $("title-label").textContent = "TV Series Name";
-      $("title-input").placeholder = "e.g. Planet Earth";
+      $("title-label").innerHTML = 'TV Series Name <span class="muted">(type partial name — accents optional)</span>';
+      $("title-input").placeholder = "e.g. planet earth, cosmos";
       $("imdb-input").placeholder = "e.g. tt0795176";
     }
   }
 
-  document.querySelectorAll(".seg-btn").forEach((btn) => {
+  document.querySelectorAll(".seg-btn[data-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".seg-btn[data-mode]").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       currentMode = btn.getAttribute("data-mode");
       updateModeUi();
@@ -145,16 +177,184 @@
   });
   updateModeUi();
 
+  // Live partial-title search for Known Movie / Known TV Series
+  async function runTitleSearch() {
+    const q = $("title-input").value.trim();
+    const box = $("title-search-results");
+    if (q.length < 2) {
+      showAlert("Type at least 2 characters to search titles.", "warn");
+      return;
+    }
+    const type = currentMode === "series" ? "series" : "movie";
+    const year = $("year-input").value.trim();
+    const dailyLimit = $("daily-limit").value.trim() || "150";
+    const offline = $("opt-offline").checked ? "1" : "0";
+
+    $("btn-title-search").disabled = true;
+    $("btn-title-search").textContent = "Searching…";
+    try {
+      const qs = new URLSearchParams({ type, q, year, daily_limit: dailyLimit, offline });
+      const data = await apiGet(`/api/search?${qs.toString()}`);
+      const results = data.results || [];
+      box.classList.remove("hidden");
+      if (!results.length) {
+        box.innerHTML = `<p class="muted" style="padding: 6px 8px; margin: 0;">No matching titles found for "${escapeHtml(q)}".</p>`;
+      } else {
+        box.innerHTML = results
+          .map(
+            (r, idx) => `
+          <button type="button" class="search-result-item" data-result-idx="${idx}">
+            <span class="search-result-title">${escapeHtml(r.title)}${r.year ? ` (${escapeHtml(r.year)})` : ""}</span>
+            <span class="search-result-meta">
+              ${r.imdb_id ? `<span class="badge badge-info">${escapeHtml(r.imdb_id)}</span>` : ""}
+              <span class="badge badge-planned">Pick</span>
+            </span>
+          </button>`
+          )
+          .join("");
+        box.querySelectorAll("[data-result-idx]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const picked = results[parseInt(btn.getAttribute("data-result-idx"), 10)];
+            if (!picked) return;
+            $("title-input").value = picked.title || "";
+            $("year-input").value = picked.year ? String(picked.year) : "";
+            $("imdb-input").value = picked.imdb_id || "";
+            box.classList.add("hidden");
+            showAlert(`Selected: ${picked.title}${picked.year ? ` (${picked.year})` : ""}${picked.imdb_id ? ` [${picked.imdb_id}]` : ""}`, "info");
+          });
+        });
+      }
+      refreshStats();
+    } catch (err) {
+      showAlert(`Title search failed: ${err.message}`, "error");
+    } finally {
+      $("btn-title-search").disabled = false;
+      $("btn-title-search").textContent = "Search";
+    }
+  }
+
+  $("btn-title-search").addEventListener("click", runTitleSearch);
+  $("title-input").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      runTitleSearch();
+    }
+  });
+
   $("daily-limit").addEventListener("input", () => refreshStats());
   $("btn-refresh-stats").addEventListener("click", () => refreshStats());
 
-  // Folder browser modal
+  // --- Folder & Video File Browser Modal ---
+
+  function updateBrowseSelectionButtons() {
+    const fileBtn = $("btn-browse-select-file");
+    if (browseAllowFiles && browseSelectedFile) {
+      fileBtn.classList.remove("hidden");
+      fileBtn.disabled = false;
+    } else {
+      fileBtn.classList.add("hidden");
+      fileBtn.disabled = true;
+    }
+  }
+
+  function renderBrowseEntries() {
+    const list = $("browse-entries");
+    const filterRaw = $("browse-filter-input").value.trim();
+    const filterNorm = foldText(filterRaw);
+
+    const dirs = browseRecursiveMode
+      ? []
+      : browseLastDirs.filter((d) => !filterNorm || foldText(d.name).includes(filterNorm));
+    const files = browseAllowFiles
+      ? browseLastFiles.filter((f) => !filterNorm || foldText(f.rel || f.name).includes(filterNorm))
+      : [];
+
+    const chunks = [];
+    if (dirs.length) {
+      if (browseAllowFiles && files.length) {
+        chunks.push(`<div class="browse-section-label">Folders (${dirs.length})</div>`);
+      }
+      chunks.push(
+        dirs
+          .map((d) => {
+            const icon = d.kind === "drive" ? "💾" : "📁";
+            return `<button type="button" class="dir-entry" data-dir="${escapeHtml(d.path)}">${icon} ${escapeHtml(d.name)}</button>`;
+          })
+          .join("")
+      );
+    }
+
+    if (files.length) {
+      const label = browseRecursiveMode ? `All Video Files (${files.length})` : `Video Files in This Folder (${files.length})`;
+      chunks.push(`<div class="browse-section-label">${label} — click to select, double-click to pick</div>`);
+      chunks.push(
+        files
+          .map((f) => {
+            const isSel = browseSelectedFile && browseSelectedFile === f.path;
+            const display = f.rel || f.name;
+            const sizeTxt = f.size_mb ? `${f.size_mb} MB` : "";
+            return `
+            <button type="button" class="file-entry ${isSel ? "selected" : ""}" data-file="${escapeHtml(f.path)}">
+              <span class="file-entry-main">
+                <span>🎬</span>
+                <span class="file-entry-name" title="${escapeHtml(display)}">${escapeHtml(display)}</span>
+              </span>
+              <span class="file-entry-meta">
+                ${sizeTxt ? `<span>${escapeHtml(sizeTxt)}</span>` : ""}
+                <span class="badge badge-info">${escapeHtml(f.ext || "VIDEO")}</span>
+              </span>
+            </button>`;
+          })
+          .join("")
+      );
+    }
+
+    if (!chunks.length) {
+      list.innerHTML = `<p class="muted" style="padding: 8px 4px;">${
+        filterNorm ? "No folders or video files match your filter." : "No subfolders or video files here."
+      }</p>`;
+    } else {
+      list.innerHTML = chunks.join("");
+    }
+
+    list.querySelectorAll(".dir-entry").forEach((el) => {
+      el.addEventListener("click", () => loadBrowseDir(el.getAttribute("data-dir")));
+    });
+    list.querySelectorAll(".file-entry").forEach((el) => {
+      el.addEventListener("click", () => {
+        browseSelectedFile = el.getAttribute("data-file");
+        renderBrowseEntries();
+        updateBrowseSelectionButtons();
+      });
+      el.addEventListener("dblclick", () => {
+        browseSelectedFile = el.getAttribute("data-file");
+        commitBrowseSelection(browseSelectedFile);
+      });
+    });
+  }
+
+  function commitBrowseSelection(pathValue) {
+    if (browseTargetInputId && pathValue) {
+      $(browseTargetInputId).value = pathValue;
+    }
+    $("browse-modal").classList.add("hidden");
+  }
+
   async function loadBrowseDir(dirPath) {
+    browseRecursiveMode = false;
+    browseSelectedFile = null;
+    $("browse-filter-input").value = "";
     try {
       const q = dirPath ? `?path=${encodeURIComponent(dirPath)}` : "";
       const data = await apiGet(`/api/browse${q}`);
       browseCurrentDir = data.current || "";
       browseParentDir = data.parent;
+      browseLastDirs = data.directories || [];
+      browseLastFiles = data.files || [];
+      if (browseAllowFiles && data.selected_file) {
+        browseSelectedFile = data.selected_file;
+      }
+
       $("browse-path-input").value = data.is_roots ? "" : (data.current || "");
       $("browse-path-input").placeholder =
         data.platform === "windows"
@@ -164,44 +364,82 @@
       $("btn-browse-up").disabled = !data.parent;
       $("btn-browse-select").disabled = !browseCurrentDir || !!data.is_roots || !!data.error;
 
+      const recBtn = $("btn-browse-recursive");
+      recBtn.classList.toggle("hidden", !browseAllowFiles || !browseCurrentDir || !!data.is_roots || !!data.error);
+      recBtn.textContent = "All Subfolder Files";
+
       if (data.error) {
         $("browse-meta").textContent = data.error;
       } else if (data.is_roots) {
         $("browse-meta").textContent =
           data.platform === "windows"
-            ? `${data.directories.length} drive(s) detected — or type a UNC network share above and press Go`
-            : `${data.directories.length} location(s) available`;
+            ? `${browseLastDirs.length} drive(s) detected — or type a UNC network share above and press Go`
+            : `${browseLastDirs.length} location(s) available`;
       } else {
-        $("browse-meta").textContent = `${data.directories.length} subfolder(s) • ${data.video_count_direct} video file(s) directly in this folder`;
+        $("browse-meta").textContent = `${browseLastDirs.length} subfolder(s) • ${browseLastFiles.length} video file(s) directly here`;
       }
 
-      const list = $("browse-entries");
-      if (!data.directories.length) {
-        list.innerHTML = `<p class="muted" style="padding: 8px 4px;">No subfolders here.</p>`;
-      } else {
-        list.innerHTML = data.directories
-          .map((d) => {
-            const icon = d.kind === "drive" ? "💾" : "📁";
-            return `<button type="button" class="dir-entry" data-dir="${escapeHtml(d.path)}">${icon} ${escapeHtml(d.name)}</button>`;
-          })
-          .join("");
-        list.querySelectorAll(".dir-entry").forEach((el) => {
-          el.addEventListener("click", () => loadBrowseDir(el.getAttribute("data-dir")));
-        });
-      }
+      renderBrowseEntries();
+      updateBrowseSelectionButtons();
     } catch (err) {
       $("browse-meta").textContent = `Error: ${err.message}`;
+    }
+  }
+
+  async function loadBrowseRecursiveFiles(dirPath) {
+    if (!dirPath) return;
+    browseRecursiveMode = true;
+    browseSelectedFile = null;
+    $("browse-filter-input").value = "";
+    $("browse-meta").textContent = "Listing video files in folder & subfolders…";
+    try {
+      const data = await apiGet(`/api/list_files?path=${encodeURIComponent(dirPath)}&recursive=1`);
+      browseCurrentDir = data.root || dirPath;
+      browseLastFiles = data.files || [];
+      $("browse-path-input").value = browseCurrentDir;
+      $("btn-browse-recursive").textContent = "Back to Folders";
+      const truncNote = data.truncated ? " (showing first 500)" : "";
+      $("browse-meta").textContent = `${data.total} video file(s) found under this folder${truncNote} — filter below and click any file`;
+      renderBrowseEntries();
+      updateBrowseSelectionButtons();
+    } catch (err) {
+      $("browse-meta").textContent = `Error listing files: ${err.message}`;
     }
   }
 
   document.querySelectorAll("[data-browse-target]").forEach((btn) => {
     btn.addEventListener("click", () => {
       browseTargetInputId = btn.getAttribute("data-browse-target");
+      browseAllowFiles = btn.getAttribute("data-allow-files") === "true";
+      $("browse-title").textContent = browseAllowFiles ? "Select Folder or Video File" : "Select Output Folder";
       const existing = $(browseTargetInputId).value.trim();
       $("browse-modal").classList.remove("hidden");
       loadBrowseDir(existing || defaultHomeDir);
     });
   });
+
+  $("btn-list-files").addEventListener("click", async () => {
+    browseTargetInputId = "input-path";
+    browseAllowFiles = true;
+    $("browse-title").textContent = "Pick a Video File";
+    const existing = $("input-path").value.trim() || defaultHomeDir;
+    $("browse-modal").classList.remove("hidden");
+    await loadBrowseDir(existing);
+    if (browseCurrentDir) {
+      await loadBrowseRecursiveFiles(browseCurrentDir);
+      $("browse-filter-input").focus();
+    }
+  });
+
+  $("btn-browse-recursive").addEventListener("click", () => {
+    if (browseRecursiveMode) {
+      loadBrowseDir(browseCurrentDir);
+    } else {
+      loadBrowseRecursiveFiles(browseCurrentDir);
+    }
+  });
+
+  $("browse-filter-input").addEventListener("input", () => renderBrowseEntries());
 
   document.querySelectorAll("[data-close-modal]").forEach((el) => {
     el.addEventListener("click", () => $("browse-modal").classList.add("hidden"));
@@ -217,18 +455,125 @@
     const typed = $("browse-path-input").value.trim();
     loadBrowseDir(typed || "__ROOTS__");
   });
-  $("btn-browse-select").addEventListener("click", () => {
-    if (browseTargetInputId && browseCurrentDir) {
-      $(browseTargetInputId).value = browseCurrentDir;
-    }
-    $("browse-modal").classList.add("hidden");
+  $("btn-browse-select").addEventListener("click", () => commitBrowseSelection(browseCurrentDir));
+  $("btn-browse-select-file").addEventListener("click", () => commitBrowseSelection(browseSelectedFile));
+
+  // --- Manual Match / Quick Fix Modal ---
+
+  function openManualMatchModal(filePath, fileName, defaultType = "movie") {
+    if (!lastJobData) return;
+    matchTargetFilePath = filePath;
+    matchTargetFileName = fileName;
+    matchModalType = defaultType === "episode" ? "series" : "movie";
+
+    $("match-file-name").textContent = fileName;
+    $("match-search-input").value = cleanFilenameForSearch(fileName);
+    $("match-search-results").innerHTML = "";
+    $("match-search-status").textContent = "Click Search (or type a shorter partial word like 'pikachu' or 'nausicaa').";
+
+    document.querySelectorAll(".match-type-btn").forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-match-type") === matchModalType);
+    });
+    $("match-ep-fields").classList.toggle("hidden", matchModalType !== "series");
+    $("match-modal").classList.remove("hidden");
+    $("match-search-input").focus();
+    $("match-search-input").select();
+  }
+
+  document.querySelectorAll("[data-close-match-modal]").forEach((el) => {
+    el.addEventListener("click", () => $("match-modal").classList.add("hidden"));
   });
 
-  // Inspect Media (0 web requests)
+  document.querySelectorAll(".match-type-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".match-type-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      matchModalType = btn.getAttribute("data-match-type");
+      $("match-ep-fields").classList.toggle("hidden", matchModalType !== "series");
+      $("match-search-results").innerHTML = "";
+    });
+  });
+
+  $("match-search-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const q = $("match-search-input").value.trim();
+    if (q.length < 2) return;
+    const statusEl = $("match-search-status");
+    const box = $("match-search-results");
+    $("btn-match-search").disabled = true;
+    statusEl.textContent = "Searching open catalogs…";
+    try {
+      const qs = new URLSearchParams({
+        type: matchModalType,
+        q,
+        daily_limit: $("daily-limit").value.trim() || "150",
+        offline: $("opt-offline").checked ? "1" : "0",
+      });
+      const data = await apiGet(`/api/search?${qs.toString()}`);
+      const results = data.results || [];
+      if (!results.length) {
+        statusEl.textContent = `No matches for "${q}". Try a shorter keyword (e.g. one distinctive word).`;
+        box.innerHTML = "";
+        return;
+      }
+      statusEl.textContent = `Found ${results.length} match(es) — click one to assign to ${matchTargetFileName}:`;
+      box.innerHTML = results
+        .map(
+          (r, idx) => `
+        <button type="button" class="search-result-item" data-assign-idx="${idx}">
+          <span class="search-result-title">${escapeHtml(r.title)}${r.year ? ` (${escapeHtml(r.year)})` : ""}</span>
+          <span class="search-result-meta">
+            ${r.imdb_id ? `<span class="badge badge-info">${escapeHtml(r.imdb_id)}</span>` : ""}
+            <span class="badge badge-planned">Assign</span>
+          </span>
+        </button>`
+        )
+        .join("");
+
+      box.querySelectorAll("[data-assign-idx]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const picked = results[parseInt(btn.getAttribute("data-assign-idx"), 10)];
+          if (!picked || !lastJobData || !matchTargetFilePath) return;
+          btn.disabled = true;
+          statusEl.textContent = `Assigning "${picked.title}"…`;
+          try {
+            const payload = {
+              file_path: matchTargetFilePath,
+              media_type: matchModalType === "series" ? "episode" : "movie",
+              title: picked.title,
+              year: picked.year || "",
+              imdb_id: picked.imdb_id || "",
+              tvdb_id: picked.tvdb_id || "",
+            };
+            if (matchModalType === "series") {
+              payload.season = parseInt($("match-season-input").value, 10) || 1;
+              payload.episode = parseInt($("match-episode-input").value, 10) || 1;
+            }
+            const updatedJob = await apiPost(`/api/jobs/${lastJobData.job_id}/assign`, payload);
+            lastJobData = updatedJob;
+            renderJobState(updatedJob);
+            renderPreview(updatedJob);
+            $("match-modal").classList.add("hidden");
+            showAlert(`Assigned "${picked.title}" to ${matchTargetFileName}. Review and click Apply Selected.`, "success");
+          } catch (err) {
+            statusEl.textContent = `Assign failed: ${err.message}`;
+            btn.disabled = false;
+          }
+        });
+      });
+      refreshStats();
+    } catch (err) {
+      statusEl.textContent = `Search error: ${err.message}`;
+    } finally {
+      $("btn-match-search").disabled = false;
+    }
+  });
+
+  // --- Inspect Media (0 web requests) ---
   $("btn-inspect").addEventListener("click", async () => {
     const inputPath = $("input-path").value.trim();
     if (!inputPath) {
-      showAlert("Enter or browse to a media folder first.", "warn");
+      showAlert("Enter or browse to a media folder or video file first.", "warn");
       return;
     }
     hideAlert();
@@ -315,23 +660,24 @@
       .join("");
   }
 
-  // Start Dry-Run Preview Scan
+  // --- Start Dry-Run Preview Scan ---
   $("scan-form").addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const inputPath = $("input-path").value.trim();
     if (!inputPath) {
-      showAlert("Please select an input media folder.", "warn");
+      showAlert("Please select an input media folder or video file.", "warn");
       return;
     }
     const titleVal = $("title-input").value.trim();
     const imdbVal = $("imdb-input").value.trim();
     if ((currentMode === "movie" || currentMode === "series") && !titleVal && !imdbVal) {
       const label = currentMode === "movie" ? "Movie Title" : "TV Series Name";
-      showAlert(`Enter a ${label} or IMDb ID, or switch to Auto (Movies & TV).`, "warn");
+      showAlert(`Enter a ${label} (or use Search) or switch to Auto (Movies & TV).`, "warn");
       return;
     }
 
     hideAlert();
+    $("title-search-results").classList.add("hidden");
     setRunningUi(true);
     try {
       const payload = {
@@ -458,6 +804,7 @@
       wrap.innerHTML = actions
         .map((a) => {
           const selectable = a.status === "planned";
+          const canRematch = a.status === "planned" || a.status === "collision";
           const confPct = (a.confidence * 100).toFixed(1);
           const mediaBadge =
             a.media_type === "episode"
@@ -475,6 +822,9 @@
           const sidecarHtml = a.sidecar_count
             ? `<span class="badge badge-info">+${a.sidecar_count} sidecar</span>`
             : "";
+          const rematchBtn = canRematch
+            ? `<button type="button" class="btn btn-ghost btn-sm" data-fix-path="${escapeHtml(a.source)}" data-fix-name="${escapeHtml(a.source_rel)}" data-fix-type="${escapeHtml(a.media_type)}">Change…</button>`
+            : "";
 
           return `
           <div class="action-row ${escapeHtml(a.status)}">
@@ -487,7 +837,10 @@
                   ${methodBadge}
                   ${sidecarHtml}
                 </div>
-                <strong style="font-size:13px;">${escapeHtml(a.display_label)}</strong>
+                <div style="display:flex; align-items:center; gap:8px;">
+                  <strong style="font-size:13px;">${escapeHtml(a.display_label)}</strong>
+                  ${rematchBtn}
+                </div>
               </div>
               <div class="path-flow">
                 <div class="path-src">${escapeHtml(a.source_rel)}</div>
@@ -503,6 +856,15 @@
       wrap.querySelectorAll(".action-select").forEach((cb) => {
         cb.addEventListener("change", updateSelectedCount);
       });
+      wrap.querySelectorAll("[data-fix-path]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          openManualMatchModal(
+            btn.getAttribute("data-fix-path"),
+            btn.getAttribute("data-fix-name"),
+            btn.getAttribute("data-fix-type")
+          );
+        });
+      });
     } else {
       wrap.classList.add("hidden");
       wrap.innerHTML = "";
@@ -514,10 +876,24 @@
       $("failures-count").textContent = String(failures.length);
       $("failures-list").innerHTML = failures
         .map(
-          (f) =>
-            `<div class="failure-item"><strong>${escapeHtml(f.file)}</strong> — ${escapeHtml(f.reason)}</div>`
+          (f) => `
+          <div class="failure-item">
+            <div class="failure-text"><strong>${escapeHtml(f.file)}</strong> — ${escapeHtml(f.reason)}</div>
+            <button type="button" class="btn btn-secondary btn-sm" data-fix-path="${escapeHtml(f.path)}" data-fix-name="${escapeHtml(f.file)}" data-fix-type="movie">Pick Match…</button>
+          </div>`
         )
         .join("");
+      $("failures-list")
+        .querySelectorAll("[data-fix-path]")
+        .forEach((btn) => {
+          btn.addEventListener("click", () => {
+            openManualMatchModal(
+              btn.getAttribute("data-fix-path"),
+              btn.getAttribute("data-fix-name"),
+              btn.getAttribute("data-fix-type")
+            );
+          });
+        });
     } else {
       failSec.classList.add("hidden");
     }

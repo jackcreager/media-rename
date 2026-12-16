@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Tuple
@@ -270,8 +271,10 @@ def _infer_show_from_parents(path: Path) -> Tuple[str, Optional[int], Optional[i
 
 def parse_media_filename(path: Path) -> ParsedFilename:
     """Parse a video file path into structured movie or TV episode hints."""
-    stem = path.stem.strip()
-    full_hint = f"{path.parent.parent.name} {path.parent.name} {stem}"
+    stem = unicodedata.normalize("NFC", path.stem.strip())
+    parent_name = unicodedata.normalize("NFC", path.parent.name)
+    grandparent_name = unicodedata.normalize("NFC", path.parent.parent.name)
+    full_hint = f"{grandparent_name} {parent_name} {stem}"
     imdb_id, tvdb_id, tmdb_id = _extract_provider_ids(full_hint)
 
     # Check if filename is explicitly an episode-only name inside a Season folder

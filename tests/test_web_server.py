@@ -234,6 +234,93 @@ class TestWebServerApi(unittest.TestCase):
             self.assertTrue(src0.exists())
             self.assertFalse(dst0.exists())
 
+    def test_browse_lists_video_files_partial_search_and_manual_assign(self) -> None:
+        sub = self.root / "library_inbox" / "nested"
+        sub.mkdir(parents=True)
+        vid = sub / "Nausica\u00e4 (1984).mkv"
+        vid.write_bytes(b"fake-mkv")
+
+        # 1) /api/browse returns video files directly inside a folder
+        st, raw = self._get(f"/api/browse?path={sub}")
+        self.assertEqual(st, 200)
+        bdata = json.loads(raw)
+        self.assertEqual(len(bdata["files"]), 1)
+        self.assertEqual(bdata["files"][0]["ext"], "MKV")
+        self.assertEqual(bdata["files"][0]["path"], str(vid.resolve()))
+
+        # 2) /api/list_files recursively lists video files from parent folder
+        st_l, raw_l = self._get(f"/api/list_files?path={self.root / 'library_inbox'}&recursive=1")
+        self.assertEqual(st_l, 200)
+        ldata = json.loads(raw_l)
+        self.assertEqual(ldata["total"], 1)
+        self.assertIn("nested", ldata["files"][0]["rel"])
+
+        # 3) /api/search supports plain-ASCII partial search for accented titles
+        search_pages = {
+            "https://v3-cinemeta.strem.io/catalog/movie/top/search=nausicaa.json": json.dumps(
+                {
+                    "metas": [
+                        {
+                            "id": "tt0087544",
+                            "imdb_id": "tt0087544",
+                            "name": "Nausicaä of the Valley of the Wind",
+                            "releaseInfo": "1984",
+                        }
+                    ]
+                }
+            ),
+            "https://v3.sg.media-imdb.com/suggestion/n/nausicaa.json": json.dumps({"d": []}),
+        }
+        with mock.patch(
+            "urllib.request.urlopen", side_effect=lambda req, timeout=20: FakeResp(search_pages[req.full_url])
+        ):
+            st_s, raw_s = self._get("/api/search?type=movie&q=nausicaa")
+            self.assertEqual(st_s, 200)
+            sdata = json.loads(raw_s)
+            self.assertEqual(len(sdata["results"]), 1)
+            self.assertEqual(sdata["results"][0]["title"], "Nausicaä of the Valley of the Wind")
+            self.assertEqual(sdata["results"][0]["imdb_id"], "tt0087544")
+
+        # 4) Manual assign moves a failed file into planned actions with Plex naming
+        st_scan, started = self._post_json(
+            "/api/scan",
+            {
+                "input_path": str(vid),
+                "mode": "auto",
+                "strategy": "filename",
+                "naming_style": "plex",
+                "offline": True,
+            },
+        )
+        self.assertEqual(st_scan, 202)
+        job_id = started["job_id"]
+        job_data = None
+        for _ in range(100):
+            _, raw_job = self._get(f"/api/jobs/{job_id}")
+            job_data = json.loads(raw_job)
+            if job_data["status"] != "running":
+                break
+            time.sleep(0.05)
+        assert job_data is not None
+        self.assertEqual(len(job_data["failures"]), 1)
+
+        st_a, updated = self._post_json(
+            f"/api/jobs/{job_id}/assign",
+            {
+                "file_path": str(vid),
+                "media_type": "movie",
+                "title": "Nausicaä of the Valley of the Wind",
+                "year": 1984,
+                "imdb_id": "tt0087544",
+            },
+        )
+        self.assertEqual(st_a, 200)
+        self.assertEqual(len(updated["failures"]), 0)
+        self.assertEqual(len(updated["actions"]), 1)
+        self.assertEqual(updated["actions"][0]["status"], "planned")
+        self.assertEqual(updated["actions"][0]["match_method"], "manual")
+        self.assertIn("Nausicaä of the Valley of the Wind (1984) {imdb-tt0087544}.mkv", updated["actions"][0]["destination"])
+
 
 if __name__ == "__main__":
     unittest.main()

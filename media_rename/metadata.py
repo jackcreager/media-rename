@@ -17,6 +17,7 @@ import difflib
 import html
 import json
 import re
+import unicodedata
 import urllib.parse
 from collections import Counter
 from dataclasses import dataclass, field
@@ -56,12 +57,43 @@ def _check_not_captcha(body: str, source_name: str) -> None:
         )
 
 
+_LIGATURE_MAP = str.maketrans(
+    {
+        "æ": "ae",
+        "Æ": "AE",
+        "œ": "oe",
+        "Œ": "OE",
+        "ß": "ss",
+        "ø": "o",
+        "Ø": "O",
+        "ł": "l",
+        "Ł": "L",
+        "đ": "d",
+        "Đ": "D",
+    }
+)
+
+
+def fold_diacritics(text: str) -> str:
+    """Fold accented/decomposed Unicode characters to plain ASCII equivalents (e.g. Pokémon -> Pokemon, Nausicaä -> Nausicaa)."""
+    translated = text.translate(_LIGATURE_MAP)
+    decomposed = unicodedata.normalize("NFKD", translated)
+    return "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+
+
+def _clean_search_query(title: str) -> str:
+    """Normalize a title into an API-friendly ASCII search string without stray dashes/accents."""
+    folded = fold_diacritics(title)
+    cleaned = re.sub(r"\s*[-–—:]\s*", " ", folded)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def _norm_title(title: str) -> str:
-    s = re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
-    return s
+    folded = fold_diacritics(title).lower()
+    return re.sub(r"[^a-z0-9]+", " ", folded).strip()
 
 
-def _title_similarity(a: str, b: str) -> float:
+def _title_similarity(a: str, b: str, allow_partial: bool = False) -> float:
     na = _norm_title(a)
     nb = _norm_title(b)
     if not na or not nb:
@@ -73,7 +105,10 @@ def _title_similarity(a: str, b: str) -> float:
     nb_no_art = re.sub(r"^(?:the|a|an)\s+", "", nb)
     if na_no_art == nb_no_art:
         return 0.96
-    return difflib.SequenceMatcher(None, na, nb).ratio()
+    ratio = difflib.SequenceMatcher(None, na, nb).ratio()
+    if allow_partial and len(na) >= 3 and (na in nb or nb in na):
+        return max(ratio, 0.85)
+    return ratio
 
 
 def _parse_year(raw: Any) -> Optional[int]:
@@ -213,8 +248,13 @@ class MovieMetadataClient:
             pass
         return None
 
-    def _search_cinemeta(self, title: str, year: Optional[int] = None) -> List[MovieInfo]:
-        encoded = urllib.parse.quote(title.strip())
+    def _search_cinemeta(
+        self, title: str, year: Optional[int] = None, allow_partial: bool = False
+    ) -> List[MovieInfo]:
+        clean_q = _clean_search_query(title)
+        if not clean_q:
+            return []
+        encoded = urllib.parse.quote(clean_q)
         url = f"{CINEMETA_BASE}/catalog/movie/top/search={encoded}.json"
         try:
             body = self.http.get_text(url, headers={"Accept": "application/json"})
@@ -237,15 +277,18 @@ class MovieMetadataClient:
             cand_imdb = str(item.get("imdb_id") or item.get("id") or "").strip()
             if cand_imdb and not cand_imdb.startswith("tt"):
                 cand_imdb = ""
-            score = self._score_candidate(title, year, cand_title, cand_year)
+            score = self._score_candidate(title, year, cand_title, cand_year, allow_partial=allow_partial)
             results.append(
                 MovieInfo(title=cand_title, year=cand_year, imdb_id=cand_imdb or None, score=score)
             )
         results.sort(key=lambda m: m.score, reverse=True)
         return results
 
-    def _search_imdb_suggest(self, title: str, year: Optional[int] = None) -> List[MovieInfo]:
-        clean = re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_")
+    def _search_imdb_suggest(
+        self, title: str, year: Optional[int] = None, allow_partial: bool = False
+    ) -> List[MovieInfo]:
+        folded = fold_diacritics(title).lower()
+        clean = re.sub(r"[^a-z0-9]+", "_", folded).strip("_")
         if not clean:
             return []
         first = clean[0]
@@ -277,7 +320,7 @@ class MovieMetadataClient:
             if not cand_title:
                 continue
             cand_year = _parse_year(item.get("y"))
-            score = self._score_candidate(title, year, cand_title, cand_year)
+            score = self._score_candidate(title, year, cand_title, cand_year, allow_partial=allow_partial)
             results.append(MovieInfo(title=cand_title, year=cand_year, imdb_id=item_id, score=score))
         results.sort(key=lambda m: m.score, reverse=True)
         return results
@@ -288,8 +331,9 @@ class MovieMetadataClient:
         query_year: Optional[int],
         cand_title: str,
         cand_year: Optional[int],
+        allow_partial: bool = False,
     ) -> float:
-        sim = _title_similarity(query_title, cand_title)
+        sim = _title_similarity(query_title, cand_title, allow_partial=allow_partial)
         if query_year is not None and cand_year is not None:
             diff = abs(query_year - cand_year)
             if diff == 0:
@@ -298,6 +342,22 @@ class MovieMetadataClient:
                 return sim * 0.82 + 0.08
             return sim * 0.45
         return sim * 0.90
+
+    def search_movies(self, query: str, year: Optional[int] = None, limit: int = 8) -> List[MovieInfo]:
+        """Interactive partial-title movie search across Cinemeta and IMDb suggestions."""
+        cands = self._search_cinemeta(query, year=year, allow_partial=True)
+        fallback = self._search_imdb_suggest(query, year=year, allow_partial=True)
+        merged: List[MovieInfo] = []
+        seen_keys: set = set()
+        for item in sorted(cands + fallback, key=lambda m: m.score, reverse=True):
+            key = item.imdb_id or (_norm_title(item.title), item.year)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            merged.append(item)
+            if len(merged) >= limit:
+                break
+        return merged
 
     def lookup_movie(self, title: str, year: Optional[int] = None, min_score: float = 0.65) -> Optional[MovieInfo]:
         cands = self._search_cinemeta(title, year=year)
@@ -356,8 +416,42 @@ class TVMazeClient:
         ep_list = json.loads(body)
         return ep_list if isinstance(ep_list, list) else []
 
+    def search_shows(self, query: str, limit: int = 8) -> List[TVMazeShow]:
+        """Interactive partial-title TV series search via TVmaze."""
+        clean_q = _clean_search_query(query)
+        if not clean_q:
+            return []
+        encoded = urllib.parse.quote_plus(clean_q)
+        search_url = f"{TVMAZE_BASE}/search/shows?q={encoded}"
+        try:
+            body = self.http.get_text(search_url, headers={"Accept": "application/json"})
+            items = json.loads(body)
+        except (RateLimitBudgetExceeded, RemoteRateLimitedError):
+            raise
+        except Exception:
+            return []
+        if not isinstance(items, list):
+            return []
+
+        results: List[TVMazeShow] = []
+        seen: set = set()
+        for entry in items:
+            raw_show = entry.get("show") if isinstance(entry, dict) else None
+            parsed = self._parse_show_payload(raw_show)
+            if not parsed:
+                continue
+            key = parsed.imdb_id or (_norm_title(parsed.name), parsed.year)
+            if key in seen:
+                continue
+            seen.add(key)
+            results.append(parsed)
+            if len(results) >= limit:
+                break
+        return results
+
     def lookup_show(self, show_name: str, year: Optional[int] = None) -> Optional[TVMazeShow]:
-        encoded = urllib.parse.quote_plus(show_name.strip())
+        clean_q = _clean_search_query(show_name) or show_name.strip()
+        encoded = urllib.parse.quote_plus(clean_q)
         if year is not None:
             # Disambiguate shows sharing a title (e.g. remakes / regional versions) using year
             search_url = f"{TVMAZE_BASE}/search/shows?q={encoded}"

@@ -30,6 +30,7 @@ from .http_client import (
 from .identifier import IdentifyConfig, identify_media_batch, parse_season_filter
 from .matcher import select_distinctive_quotes
 from .media_extract import extract_media_info
+from .metadata import MovieMetadataClient, TVMazeClient
 from .paths import (
     VIDEO_EXTENSIONS,
     default_cache_db_path,
@@ -42,6 +43,7 @@ from .renamer import (
     VALID_NAMING_STYLES,
     RenameAction,
     execute_renames,
+    format_plex_jellyfin_target,
     plan_renames,
     undo_from_manifest,
 )
@@ -114,7 +116,11 @@ def list_system_roots() -> List[Dict[str, str]]:
 
 
 def browse_directory(raw_dir: Optional[str]) -> Dict[str, Any]:
-    """Browse a local directory, Windows drive, UNC network share, or virtual roots list."""
+    """Browse a local directory, Windows drive, UNC network share, or virtual roots list.
+
+    Returns both subdirectories and supported video files directly inside the folder
+    so users can select either a whole folder or a single video file without typing.
+    """
     platform_name = "windows" if os.name == "nt" else ("macos" if sys.platform == "darwin" else "linux")
     req = (raw_dir or "").strip()
 
@@ -127,10 +133,13 @@ def browse_directory(raw_dir: Optional[str]) -> Dict[str, Any]:
             "is_roots": True,
             "platform": platform_name,
             "directories": roots,
+            "files": [],
             "video_count_direct": 0,
+            "selected_file": None,
             "error": None,
         }
 
+    selected_file: Optional[str] = None
     if not req:
         target = Path.home()
     else:
@@ -139,6 +148,9 @@ def browse_directory(raw_dir: Optional[str]) -> Dict[str, Any]:
         target = Path(req).expanduser()
 
     try:
+        if target.exists() and target.is_file():
+            selected_file = str(target.resolve())
+            target = target.parent
         exists_dir = target.exists() and target.is_dir()
     except OSError:
         exists_dir = False
@@ -152,7 +164,9 @@ def browse_directory(raw_dir: Optional[str]) -> Dict[str, Any]:
                 "is_roots": False,
                 "platform": platform_name,
                 "directories": [],
+                "files": [],
                 "video_count_direct": 0,
+                "selected_file": None,
                 "error": (
                     f"Folder not found or unreachable: {req}. "
                     "Check the path, drive letter, or network share."
@@ -168,7 +182,7 @@ def browse_directory(raw_dir: Optional[str]) -> Dict[str, Any]:
         current_str = str(target)
 
     dirs: List[Dict[str, str]] = []
-    videos_here = 0
+    files: List[Dict[str, Any]] = []
     error_msg: Optional[str] = None
     try:
         entries = sorted(resolved.iterdir(), key=lambda p: p.name.lower())
@@ -179,7 +193,19 @@ def browse_directory(raw_dir: Optional[str]) -> Dict[str, Any]:
                 if entry.is_dir():
                     dirs.append({"name": entry.name, "path": str(entry), "kind": "dir"})
                 elif is_video_file(entry):
-                    videos_here += 1
+                    try:
+                        size_mb = round(entry.stat().st_size / (1024 * 1024), 1)
+                    except OSError:
+                        size_mb = 0.0
+                    files.append(
+                        {
+                            "name": entry.name,
+                            "path": str(entry),
+                            "kind": "file",
+                            "ext": entry.suffix.lower().lstrip(".").upper(),
+                            "size_mb": size_mb,
+                        }
+                    )
             except OSError:
                 continue
     except PermissionError:
@@ -196,7 +222,9 @@ def browse_directory(raw_dir: Optional[str]) -> Dict[str, Any]:
         "is_roots": False,
         "platform": platform_name,
         "directories": dirs,
-        "video_count_direct": videos_here,
+        "files": files,
+        "video_count_direct": len(files),
+        "selected_file": selected_file,
         "error": error_msg,
     }
 
@@ -221,6 +249,10 @@ class ScanJob:
     error: Optional[str] = None
     input_root: str = ""
     output_root: str = ""
+    naming_style: str = "standard"
+    organize_folders: bool = True
+    separate_libraries: bool = False
+    preserve_edition: bool = True
     actions: List[RenameAction] = field(default_factory=list)
     failures: List[Dict[str, str]] = field(default_factory=list)
     cancel_event: threading.Event = field(default_factory=threading.Event)
@@ -337,6 +369,166 @@ class WebAppState:
         with self._lock:
             return self.jobs.get(job_id)
 
+    def search_titles(
+        self,
+        media_type: str,
+        query: str,
+        year: Optional[int] = None,
+        daily_limit: int = 150,
+        offline: bool = False,
+    ) -> Dict[str, Any]:
+        """Interactive partial-title search for movies or TV series (diacritic-insensitive)."""
+        q = query.strip()
+        if len(q) < 2:
+            return {"results": [], "error": None}
+
+        mtype = media_type.strip().lower()
+        results: List[Dict[str, Any]] = []
+        with MediaCache(self.cache_db_path) as cache:
+            http = PoliteHttpClient(
+                cache=cache,
+                config=RateLimitConfig(
+                    delay_seconds=0.3,
+                    jitter_seconds=0.0,
+                    max_requests_per_run=10,
+                    daily_limit=max(0, daily_limit),
+                ),
+                offline=offline,
+            )
+            if mtype == "series":
+                client = TVMazeClient(http)
+                for show in client.search_shows(q, limit=10):
+                    results.append(
+                        {
+                            "media_type": "episode",
+                            "title": show.name,
+                            "year": show.year,
+                            "imdb_id": show.imdb_id or "",
+                            "tvdb_id": show.tvdb_id or "",
+                        }
+                    )
+            else:
+                client = MovieMetadataClient(http)
+                for movie in client.search_movies(q, year=year, limit=10):
+                    results.append(
+                        {
+                            "media_type": "movie",
+                            "title": movie.title,
+                            "year": movie.year,
+                            "imdb_id": movie.imdb_id or "",
+                            "tvdb_id": "",
+                        }
+                    )
+            stats = cache.get_stats()
+        return {"results": results, "requests_today": stats["requests_today"]}
+
+    def assign_manual_match(self, job: ScanJob, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Assign a user-chosen movie or TV episode match to a file from a completed job."""
+        raw_file = str(payload.get("file_path") or "").strip()
+        if not raw_file:
+            raise ValueError("file_path is required")
+        video = Path(raw_file).expanduser().resolve()
+        if not video.is_file():
+            raise ValueError(f"Video file not found: {video}")
+
+        media_type = str(payload.get("media_type") or "movie").strip().lower()
+        title = str(payload.get("title") or "").strip()
+        if not title:
+            raise ValueError("title is required")
+
+        raw_year = str(payload.get("year") or "").strip()
+        year = int(raw_year) if raw_year.isdigit() else None
+        imdb_id = str(payload.get("imdb_id") or "").strip() or None
+        tvdb_id = str(payload.get("tvdb_id") or "").strip() or None
+        edition = str(payload.get("edition") or "").strip()
+
+        season: Optional[int] = None
+        episode: Optional[int] = None
+        episode_title = str(payload.get("episode_title") or "").strip()
+
+        if media_type == "episode":
+            raw_s = str(payload.get("season") if payload.get("season") is not None else "").strip()
+            raw_e = str(payload.get("episode") if payload.get("episode") is not None else "").strip()
+            if not raw_s.isdigit() or not raw_e.isdigit():
+                raise ValueError("season and episode numbers are required for a TV episode match")
+            season = int(raw_s)
+            episode = int(raw_e)
+            if not episode_title:
+                # Best-effort lookup of canonical episode title from TVmaze cache/API
+                try:
+                    with MediaCache(self.cache_db_path) as cache:
+                        http = PoliteHttpClient(
+                            cache=cache,
+                            config=RateLimitConfig(delay_seconds=0.2, jitter_seconds=0.0, max_requests_per_run=5),
+                        )
+                        tvm = TVMazeClient(http)
+                        show = tvm.lookup_by_imdb(imdb_id) if imdb_id else tvm.lookup_show(title, year=year)
+                        if show:
+                            episode_title = show.episodes.get((season, episode), "")
+                            if not year and show.year:
+                                year = show.year
+                            if not imdb_id and show.imdb_id:
+                                imdb_id = show.imdb_id
+                            if not tvdb_id and show.tvdb_id:
+                                tvdb_id = show.tvdb_id
+                except Exception:
+                    pass
+        else:
+            media_type = "movie"
+            if not edition:
+                edition = parse_media_filename(video).edition
+
+        output_root = Path(job.output_root) if job.output_root else video.parent
+        dst = format_plex_jellyfin_target(
+            output_root=output_root,
+            source_path=video,
+            media_type=media_type,
+            title=title,
+            year=year,
+            season=season,
+            episode=episode,
+            episode_title=episode_title,
+            edition=edition if job.preserve_edition else "",
+            imdb_id=imdb_id,
+            tvdb_id=tvdb_id,
+            organize_folders=job.organize_folders,
+            naming_style=job.naming_style,
+            separate_libraries=job.separate_libraries,
+        )
+
+        if media_type == "episode" and season is not None and episode is not None:
+            ep_code = f"S{season:02d}E{episode:02d}"
+            label = f"{title} - {ep_code}" + (f" - {episode_title}" if episode_title else "")
+        else:
+            label = f"{title} ({year})" if year else title
+            if edition and job.preserve_edition:
+                label += f" [{edition}]"
+
+        new_action = RenameAction(
+            source=video,
+            destination=dst,
+            media_type=media_type,
+            display_label=label,
+            confidence=1.0,
+            margin=1.0,
+            match_method="manual",
+            imdb_id=imdb_id,
+            note="Manually selected match",
+        )
+
+        # Remove any previous planned entry or failure entry for this exact file
+        job.actions = [a for a in job.actions if a.source.resolve() != video]
+        job.failures = [f for f in job.failures if Path(f["path"]).resolve() != video]
+        job.actions.append(new_action)
+        # Re-evaluate collision & sidecar planning across planned actions
+        for act in job.actions:
+            if act.status in ("collision", "already_organized"):
+                act.status = "planned"
+                act.note = ""
+        plan_renames(job.actions)
+        job.log(f"Manually matched {video.name} -> {label}")
+        return job.to_dict()
+
     def _run_scan_job(self, job: ScanJob, params: Dict[str, Any]) -> None:
         try:
             raw_input = str(params.get("input_path") or "").strip()
@@ -380,6 +572,11 @@ class WebAppState:
             naming_style = str(params.get("naming_style") or "standard").strip().lower()
             if naming_style not in VALID_NAMING_STYLES:
                 naming_style = "standard"
+
+            job.naming_style = naming_style
+            job.organize_folders = organize_folders
+            job.separate_libraries = separate_libraries
+            job.preserve_edition = preserve_edition
 
             max_cues = max(20, int(params.get("max_cues", 200)))
             min_confidence = float(params.get("min_confidence", 0.20))
@@ -555,6 +752,65 @@ def make_handler(state: WebAppState):
                 self._send_json(browse_directory(raw_dir))
                 return
 
+            if path == "/api/list_files":
+                raw_target = (query.get("path") or [""])[0].strip()
+                if not raw_target:
+                    self._send_json({"error": "path is required"}, HTTPStatus.BAD_REQUEST)
+                    return
+                target = Path(raw_target).expanduser()
+                if not target.exists():
+                    self._send_json({"error": f"Path not found: {target}"}, HTTPStatus.BAD_REQUEST)
+                    return
+                recursive = (query.get("recursive") or ["1"])[0] != "0"
+                all_vids = discover_video_files(target, recursive=recursive)
+                base_root = target.resolve() if target.is_dir() else target.resolve().parent
+                items = []
+                for p in all_vids[:500]:
+                    try:
+                        rel = str(p.resolve().relative_to(base_root))
+                    except ValueError:
+                        rel = p.name
+                    items.append(
+                        {
+                            "name": p.name,
+                            "rel": rel,
+                            "path": str(p),
+                            "ext": p.suffix.lower().lstrip(".").upper(),
+                        }
+                    )
+                self._send_json(
+                    {
+                        "root": str(base_root),
+                        "total": len(all_vids),
+                        "truncated": len(all_vids) > 500,
+                        "files": items,
+                    }
+                )
+                return
+
+            if path == "/api/search":
+                q = (query.get("q") or [""])[0]
+                mtype = (query.get("type") or ["movie"])[0]
+                raw_year = (query.get("year") or [""])[0].strip()
+                year = int(raw_year) if raw_year.isdigit() else None
+                raw_daily = (query.get("daily_limit") or ["150"])[0].strip()
+                daily_limit = int(raw_daily) if raw_daily.isdigit() else 150
+                offline = (query.get("offline") or ["0"])[0] == "1"
+                try:
+                    data = state.search_titles(
+                        media_type=mtype,
+                        query=q,
+                        year=year,
+                        daily_limit=daily_limit,
+                        offline=offline,
+                    )
+                    self._send_json(data)
+                except (RateLimitBudgetExceeded, RemoteRateLimitedError) as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.TOO_MANY_REQUESTS)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+
             if path.startswith("/api/jobs/"):
                 job_id = path[len("/api/jobs/") :].strip("/")
                 job = state.get_job(job_id)
@@ -658,6 +914,22 @@ def make_handler(state: WebAppState):
                     return
                 job.cancel_event.set()
                 self._send_json({"job_id": job_id, "cancelling": True})
+                return
+
+            if path.startswith("/api/jobs/") and path.endswith("/assign"):
+                job_id = path[len("/api/jobs/") : -len("/assign")].strip("/")
+                job = state.get_job(job_id)
+                if not job:
+                    self._send_json({"error": "Job not found"}, HTTPStatus.NOT_FOUND)
+                    return
+                if job.status != "done":
+                    self._send_json({"error": "Wait until scan job finishes before editing matches"}, HTTPStatus.CONFLICT)
+                    return
+                try:
+                    updated = state.assign_manual_match(job, body)
+                    self._send_json(updated)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                 return
 
             if path == "/api/apply":
