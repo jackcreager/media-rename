@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "media-rename"
+version = "2.0.0"
+description = "Zero-dependency media identifier and Plex/Jellyfin renamer for movies and TV shows across video formats."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+keywords = ["plex", "jellyfin", "media", "renamer", "movies", "tv", "subtitles", "mkv", "mp4", "organizer"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Environment :: Web Environment",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Video",
+    "Topic :: Utilities",
+]
+dependencies = []
+
+[project.scripts]
+media-rename = "media_rename.cli:main"
+media-rename-web = "media_rename.web:main"
+
+[tool.setuptools.packages.find]
+include = ["media_rename*"]
+
+[tool.setuptools.package-data]
+media_rename = [
+    "web/*.html",
+    "web/*.css",
+    "web/*.js",
+    "macos_ocr.swift",
+    "win_ocr.ps1",
+]

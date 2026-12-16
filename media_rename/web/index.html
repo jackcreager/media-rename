@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="csrf-token" content="__CSRF_TOKEN__" />
+  <title>Media Rename — Plex &amp; Jellyfin Organizer</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">MR</div>
+        <div>
+          <h1>Media Rename</h1>
+          <p class="subtitle">Identify movies &amp; TV episodes across video formats &rarr; organize cleanly for Plex &amp; Jellyfin</p>
+        </div>
+      </div>
+
+      <div class="quota-strip">
+        <div class="stat-pill">
+          <span class="stat-label">Cached Transcripts</span>
+          <strong id="stat-transcripts">0</strong>
+        </div>
+        <div class="stat-pill quota-pill">
+          <div class="quota-header">
+            <span class="stat-label">Requests Today</span>
+            <strong id="stat-daily">0 / 150</strong>
+          </div>
+          <div class="progress-track">
+            <div id="stat-daily-bar" class="progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+        <button id="btn-refresh-stats" class="btn btn-ghost btn-sm" title="Refresh cache stats">Refresh</button>
+      </div>
+    </header>
+
+    <main class="main-grid">
+      <!-- Left Column: Configuration -->
+      <section class="card config-card">
+        <div class="card-header">
+          <h2>1. Source &amp; Mode</h2>
+          <div class="segmented" role="tablist" aria-label="Identification mode">
+            <button type="button" class="seg-btn active" data-mode="auto">Auto (Movies &amp; TV)</button>
+            <button type="button" class="seg-btn" data-mode="movie">Known Movie</button>
+            <button type="button" class="seg-btn" data-mode="series">Known TV Series</button>
+          </div>
+        </div>
+
+        <form id="scan-form" autocomplete="off">
+          <div class="field">
+            <label for="input-path">Media Folder (or single video file)</label>
+            <div class="input-row">
+              <input id="input-path" type="text" placeholder="/path/to/unsorted/media" required />
+              <button type="button" class="btn btn-secondary" data-browse-target="input-path">Browse…</button>
+            </div>
+            <span class="hint">Supports MKV, MP4, M4V, MOV, AVI, WebM, TS, M2TS, WMV, MPG, and more.</span>
+          </div>
+
+          <div id="target-fields" class="target-fields hidden">
+            <div class="field-grid-2">
+              <div class="field">
+                <label id="title-label" for="title-input">Title</label>
+                <input id="title-input" type="text" placeholder="e.g. Inception" />
+              </div>
+              <div class="field">
+                <label for="year-input">Year <span class="muted">(optional)</span></label>
+                <input id="year-input" type="number" min="1880" max="2100" placeholder="e.g. 2010" />
+              </div>
+            </div>
+            <div class="field-grid-2">
+              <div class="field">
+                <label for="imdb-input">IMDb ID <span class="muted">(optional)</span></label>
+                <input id="imdb-input" type="text" placeholder="e.g. tt1375666" />
+              </div>
+              <div id="season-field" class="field hidden">
+                <label for="season-filter">Season Filter <span class="muted">(optional)</span></label>
+                <input id="season-filter" type="text" placeholder="e.g. 1 or 1-3" />
+              </div>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="output-path">Output Library Folder <span class="muted">(optional — defaults to input folder)</span></label>
+            <div class="input-row">
+              <input id="output-path" type="text" placeholder="Leave blank to organize inside input folder" />
+              <button type="button" class="btn btn-secondary" data-browse-target="output-path">Browse…</button>
+            </div>
+          </div>
+
+          <div class="field-grid-2">
+            <div class="field">
+              <label for="naming-style">Plex / Jellyfin Naming Style</label>
+              <select id="naming-style">
+                <option value="standard" selected>Standard (Plex &amp; Jellyfin)</option>
+                <option value="plex">Plex ID Tags ({imdb-tt...})</option>
+                <option value="jellyfin">Jellyfin ID Tags ([imdbid-tt...])</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="strategy-select">Identification Strategy</label>
+              <select id="strategy-select">
+                <option value="auto" selected>Auto (Filename + Subtitles)</option>
+                <option value="filename">Filename &amp; Container Metadata</option>
+                <option value="subtitles">Subtitles Dialogue Match Only</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="divider"></div>
+          <div class="section-subhead">
+            <h3>2. Rate &amp; Batch Limits</h3>
+            <span class="badge badge-info">Cached lookups cost 0 requests</span>
+          </div>
+
+          <div class="limits-grid">
+            <div class="field">
+              <label for="max-files">Max Files / Batch</label>
+              <input id="max-files" type="number" min="0" max="500" value="25" />
+              <span class="hint">0 = all files</span>
+            </div>
+            <div class="field">
+              <label for="batch-offset">Batch Offset</label>
+              <input id="batch-offset" type="number" min="0" value="0" />
+              <span class="hint">Skip first N files</span>
+            </div>
+            <div class="field">
+              <label for="max-requests">Max Requests / Run</label>
+              <input id="max-requests" type="number" min="0" max="500" value="30" />
+              <span class="hint">Stops &amp; saves cache</span>
+            </div>
+            <div class="field">
+              <label for="daily-limit">Daily Request Cap</label>
+              <input id="daily-limit" type="number" min="0" max="2000" value="150" />
+              <span class="hint">0 = unlimited</span>
+            </div>
+            <div class="field">
+              <label for="delay-sec">Delay (seconds)</label>
+              <input id="delay-sec" type="number" min="0" max="30" step="0.5" value="1.5" />
+              <span class="hint">Polite per-host gap</span>
+            </div>
+            <div class="field">
+              <label for="lang-code">Subtitle Language</label>
+              <input id="lang-code" type="text" value="eng" placeholder="eng" />
+              <span class="hint">Prefers full track</span>
+            </div>
+          </div>
+
+          <div class="toggles-grid">
+            <label class="toggle">
+              <input id="opt-organize" type="checkbox" checked />
+              <span>Organize into clean Plex/Jellyfin folders</span>
+            </label>
+            <label class="toggle">
+              <input id="opt-separate-libs" type="checkbox" />
+              <span>Separate into <code>Movies/</code> &amp; <code>TV Shows/</code> subfolders</span>
+            </label>
+            <label class="toggle">
+              <input id="opt-offline" type="checkbox" />
+              <span>Offline mode (local cache only, 0 web requests)</span>
+            </label>
+            <label class="toggle">
+              <input id="opt-copy" type="checkbox" />
+              <span>Copy files instead of moving</span>
+            </label>
+            <label class="toggle">
+              <input id="opt-cleanup" type="checkbox" />
+              <span>Remove empty subfolders after moving</span>
+            </label>
+          </div>
+
+          <div class="action-bar">
+            <button type="button" id="btn-inspect" class="btn btn-secondary">Inspect Media (0 reqs)</button>
+            <button type="submit" id="btn-scan" class="btn btn-primary">Run Dry-Run Preview</button>
+            <button type="button" id="btn-cancel" class="btn btn-danger hidden">Stop Job</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Right Column: Live Activity, Inspect, Preview & Undo -->
+      <section class="results-column">
+        <div id="alert-banner" class="alert hidden" role="status"></div>
+
+        <!-- Job Status & Logs -->
+        <div id="job-card" class="card hidden">
+          <div class="card-header">
+            <div class="status-title">
+              <span id="job-badge" class="badge badge-running">RUNNING</span>
+              <h2 id="job-phase">Starting…</h2>
+            </div>
+            <div class="job-metrics">
+              <span id="job-files-metric">0 / 0 files</span>
+              <span class="dot">•</span>
+              <span id="job-reqs-metric">0 reqs (0 cache hits)</span>
+            </div>
+          </div>
+          <pre id="job-logs" class="log-console"></pre>
+        </div>
+
+        <!-- Inspect Results -->
+        <div id="inspect-card" class="card hidden">
+          <div class="card-header">
+            <h2>Media Inspection</h2>
+            <span id="inspect-summary" class="muted"></span>
+          </div>
+          <div id="inspect-list" class="inspect-list"></div>
+        </div>
+
+        <!-- Preview & Apply Results -->
+        <div id="preview-card" class="card">
+          <div class="card-header">
+            <div>
+              <h2>3. Rename Preview &amp; Apply</h2>
+              <p id="preview-subtitle" class="muted">Run a dry-run preview to verify matches before any files are modified.</p>
+            </div>
+            <div id="preview-controls" class="preview-controls hidden">
+              <button type="button" id="btn-next-batch" class="btn btn-ghost btn-sm hidden">Next Batch &rarr;</button>
+              <button type="button" id="btn-select-all" class="btn btn-ghost btn-sm">Select All</button>
+              <button type="button" id="btn-apply" class="btn btn-success">Apply Selected (<span id="selected-count">0</span>)</button>
+            </div>
+          </div>
+
+          <div id="empty-preview" class="empty-state">
+            <p><strong>Safe Dry-Run Workflow</strong></p>
+            <ol>
+              <li>Click <strong>Browse…</strong> to select any folder of movies, TV shows, or mixed video files.</li>
+              <li>Optionally click <strong>Inspect Media</strong> to check filename hints, container tags, and subtitle tracks (0 web requests).</li>
+              <li>Click <strong>Run Dry-Run Preview</strong> to identify files and inspect proposed Plex/Jellyfin paths.</li>
+              <li>Uncheck anything you want to skip, then click <strong>Apply Selected</strong> (every batch is reversible via Undo History).</li>
+            </ol>
+          </div>
+
+          <div id="actions-table-wrap" class="actions-list hidden"></div>
+
+          <div id="failures-section" class="failures-section hidden">
+            <h3>Unmatched / Skipped Files (<span id="failures-count">0</span>)</h3>
+            <div id="failures-list" class="failures-list"></div>
+          </div>
+        </div>
+
+        <!-- Undo History -->
+        <div class="card">
+          <div class="card-header">
+            <h2>Undo History</h2>
+            <span class="muted">Every Apply run saves a reversible rollback manifest</span>
+          </div>
+          <div id="undo-list" class="undo-list">
+            <p class="muted">No undo manifests yet.</p>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Folder Browser Modal -->
+  <div id="browse-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="browse-title">
+    <div class="modal-backdrop" data-close-modal></div>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="browse-title">Select Folder</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal>&times;</button>
+      </div>
+      <div class="modal-path-bar">
+        <button type="button" id="btn-browse-up" class="btn btn-secondary btn-sm">&uarr; Up</button>
+        <button type="button" id="btn-browse-roots" class="btn btn-secondary btn-sm">Drives</button>
+        <button type="button" id="btn-browse-home" class="btn btn-ghost btn-sm">Home</button>
+        <form id="browse-go-form" class="browse-go-form">
+          <input id="browse-path-input" type="text" placeholder="Type folder path, drive, or network share" />
+          <button type="submit" class="btn btn-secondary btn-sm">Go</button>
+        </form>
+      </div>
+      <div id="browse-meta" class="browse-meta"></div>
+      <div id="browse-entries" class="browse-entries"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close-modal>Cancel</button>
+        <button type="button" id="btn-browse-select" class="btn btn-primary">Use This Folder</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
